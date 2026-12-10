@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -260,15 +259,11 @@ func forgetPaged() {
 
 func readPagedProviders(path string) map[string]string {
 	ids := map[string]string{}
-	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro&_pragma=busy_timeout(2000)"}
-	if len(u.Path) >= 2 && u.Path[1] == ':' {
-		u.Path = "/" + u.Path
-	}
-	db, err := sql.Open("sqlite", u.String())
+	db, closeDB, err := openCodexStateRO(path)
 	if err != nil {
 		return ids
 	}
-	defer db.Close()
+	defer closeDB()
 	rows, err := db.Query(`SELECT id, model_provider FROM threads WHERE history_mode = 'paginated'`)
 	if err != nil {
 		return ids
@@ -431,6 +426,11 @@ func moveCodexPaths(id, to string, paths []string, now time.Time, auto bool) (Co
 	for _, home := range homes {
 		for _, db := range codexStateDBs(home) {
 			if ok, err := moveCodexThread(db, id, to); err != nil {
+				if len(mv.DB) == 0 && errors.Is(err, ErrActive) {
+					putBack()
+					os.RemoveAll(dir)
+					return CodexMove{}, err
+				}
 				return mv, fmt.Errorf("the files moved, but Codex's %s didn't: %w", filepath.Base(db), err)
 			} else if ok {
 				mv.DB = append(mv.DB, db)
@@ -492,6 +492,9 @@ func holdCodexThread(home, id string) (letGo func(), err error) {
 	} else if err != nil {
 		return nil, err
 	}
+	if distro, _, linuxHome, ok := wslShareOf(home); ok {
+		return wslHoldCodexThread(distro, linuxHome, id)
+	}
 	coord := filepath.Join(locks, ".coordination.lock")
 	unlock, held := filelock.Lock(coord, filelock.Wait)
 	if !held {
@@ -530,11 +533,7 @@ func holdCodexThread(home, id string) (letGo func(), err error) {
 func CodexThreadProviders(home string) []string {
 	var out []string
 	for _, p := range codexStateDBs(home) {
-		u := url.URL{Scheme: "file", Path: filepath.ToSlash(p), RawQuery: "mode=ro&_pragma=busy_timeout(2000)"}
-		if len(u.Path) >= 2 && u.Path[1] == ':' {
-			u.Path = "/" + u.Path
-		}
-		db, err := sql.Open("sqlite", u.String())
+		db, closeDB, err := openCodexStateRO(p)
 		if err != nil {
 			continue
 		}
@@ -548,7 +547,7 @@ func CodexThreadProviders(home string) []string {
 			}
 			rows.Close()
 		}
-		db.Close()
+		closeDB()
 	}
 	return out
 }
@@ -559,11 +558,7 @@ func CodexThreadProviders(home string) []string {
 func codexThreadsOn(home, p string) []string {
 	var out []string
 	for _, path := range codexStateDBs(home) {
-		u := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro&_pragma=busy_timeout(2000)"}
-		if len(u.Path) >= 2 && u.Path[1] == ':' {
-			u.Path = "/" + u.Path
-		}
-		db, err := sql.Open("sqlite", u.String())
+		db, closeDB, err := openCodexStateRO(path)
 		if err != nil {
 			continue
 		}
@@ -577,7 +572,7 @@ func codexThreadsOn(home, p string) []string {
 			}
 			rows.Close()
 		}
-		db.Close()
+		closeDB()
 	}
 	return out
 }
@@ -592,11 +587,7 @@ func CodexThreadsBy(home, p string) (threads map[string]CodexThreadBy, ok bool) 
 	threads = map[string]CodexThreadBy{}
 	ok = true
 	for _, path := range codexStateDBs(home) {
-		u := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro&_pragma=busy_timeout(2000)"}
-		if len(u.Path) >= 2 && u.Path[1] == ':' {
-			u.Path = "/" + u.Path
-		}
-		db, err := sql.Open("sqlite", u.String())
+		db, closeDB, err := openCodexStateRO(path)
 		if err != nil {
 			ok = false
 			continue
@@ -604,7 +595,7 @@ func CodexThreadsBy(home, p string) (threads map[string]CodexThreadBy, ok bool) 
 		rows, err := db.Query(`SELECT id, COALESCE(originator, ''), COALESCE(model, '') FROM threads WHERE model_provider = ?`, p)
 		if err != nil {
 			ok = false
-			db.Close()
+			closeDB()
 			continue
 		}
 		for rows.Next() {
@@ -618,7 +609,7 @@ func CodexThreadsBy(home, p string) (threads map[string]CodexThreadBy, ok bool) 
 			ok = false
 		}
 		rows.Close()
-		db.Close()
+		closeDB()
 	}
 	return threads, ok
 }
@@ -649,11 +640,7 @@ func CodexThreadsBusyOnBut(home, p string, skip func(id string) bool) bool {
 	now := time.Now()
 	locked := codexLockedIDs(home)
 	for _, path := range codexStateDBs(home) {
-		u := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro&_pragma=busy_timeout(2000)"}
-		if len(u.Path) >= 2 && u.Path[1] == ':' {
-			u.Path = "/" + u.Path
-		}
-		db, err := sql.Open("sqlite", u.String())
+		db, closeDB, err := openCodexStateRO(path)
 		if err != nil {
 			continue
 		}
@@ -670,14 +657,14 @@ func CodexThreadsBusyOnBut(home, p string, skip func(id string) bool) bool {
 					held = true
 				}
 				if r != "" {
-					paths = append(paths, r)
+					paths = append(paths, codexRolloutIn(home, r))
 				}
 			}
 			rows.Close()
 		}
-		db.Close()
+		closeDB()
 		for _, r := range paths {
-			if fi, err := os.Stat(filepath.Clean(r)); err == nil && now.Sub(fi.ModTime()) < ActiveWindow {
+			if fi, err := os.Stat(r); err == nil && now.Sub(fi.ModTime()) < ActiveWindow {
 				return true
 			}
 		}
@@ -712,6 +699,9 @@ func codexLockedIDs(home string) map[string]bool {
 	}
 	if len(ids) == 0 {
 		return nil
+	}
+	if distro, _, linuxHome, ok := wslShareOf(home); ok {
+		return wslCodexLockedIDs(distro, linuxHome, ids)
 	}
 	unlock, ok := filelock.Lock(filepath.Join(locks, ".coordination.lock"), filelock.Wait)
 	if !ok {
@@ -907,11 +897,7 @@ func moveRecentCodexThreads(home, from, to string, since time.Time, budget int64
 	}
 	var ids []string
 	for _, p := range codexStateDBs(home) {
-		u := url.URL{Scheme: "file", Path: filepath.ToSlash(p), RawQuery: "mode=ro&_pragma=busy_timeout(2000)"}
-		if len(u.Path) >= 2 && u.Path[1] == ':' {
-			u.Path = "/" + u.Path
-		}
-		db, err := sql.Open("sqlite", u.String())
+		db, closeDB, err := openCodexStateRO(p)
 		if err != nil {
 			continue
 		}
@@ -922,8 +908,8 @@ func moveRecentCodexThreads(home, from, to string, since time.Time, budget int64
 				if rs.Scan(&id, &path) != nil || !safeID.MatchString(id) || contains(ids, id) {
 					continue
 				}
-				path = filepath.Clean(path)
-				if !filepath.IsAbs(path) || !strings.Contains(filepath.Base(path), id) || !sameDir(codexHomeOf(path), home) {
+				path = codexRolloutIn(home, path)
+				if !codexIsAbs(path) || !strings.Contains(filepath.Base(path), id) || !sameDir(codexHomeOf(path), home) {
 					continue
 				}
 				// packed: the plain file gone, the .zst there and on
@@ -942,7 +928,7 @@ func moveRecentCodexThreads(home, from, to string, since time.Time, budget int64
 			}
 			rs.Close()
 		}
-		db.Close()
+		closeDB()
 	}
 	return moveCodexThreadIDs(home, from, to, ids, budget)
 }
@@ -1091,7 +1077,7 @@ func rewriteCodexProvider(path, to string) (changed, kept bool, err error) {
 	}
 	in.Close()
 	os.Chtimes(tmp.Name(), fi.ModTime(), fi.ModTime())
-	if err := os.Rename(tmp.Name(), path); err != nil {
+	if err := steady.Rename(tmp.Name(), path); err != nil {
 		return false, false, err
 	}
 	done = true
@@ -1102,26 +1088,11 @@ func rewriteCodexProvider(path, to string) (changed, kept bool, err error) {
 // database, and says whether it had a row there. A database without the
 // threads table (another version of Codex) is left alone.
 func moveCodexThread(path, id, to string) (bool, error) {
-	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "_pragma=busy_timeout(5000)"}
-	if len(u.Path) >= 2 && u.Path[1] == ':' {
-		u.Path = "/" + u.Path
-	}
-	db, err := sql.Open("sqlite", u.String())
+	done, err := updateCodexThreadProviders(path, []string{id}, "", to, false)
 	if err != nil {
 		return false, err
 	}
-	defer db.Close()
-	var n int
-	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('threads') WHERE name IN ('id','model_provider')`).Scan(&n); err != nil || n != 2 {
-		return false, nil
-	}
-	defer forgetPaged()
-	res, err := db.Exec(`UPDATE threads SET model_provider = ? WHERE id = ?`, to, id)
-	if err != nil {
-		return false, err
-	}
-	rows, _ := res.RowsAffected()
-	return rows > 0, nil
+	return len(done) > 0, nil
 }
 
 // RelabelCodexThreads moves the threads of a Codex folder its state
@@ -1147,11 +1118,7 @@ func RelabelCodexThreads(home, from, to string) ([]string, error) {
 	type row struct{ db, id, path string }
 	var rows []row
 	for _, p := range codexStateDBs(home) {
-		u := url.URL{Scheme: "file", Path: filepath.ToSlash(p), RawQuery: "mode=ro&_pragma=busy_timeout(2000)"}
-		if len(u.Path) >= 2 && u.Path[1] == ':' {
-			u.Path = "/" + u.Path
-		}
-		db, err := sql.Open("sqlite", u.String())
+		db, closeDB, err := openCodexStateRO(p)
 		if err != nil {
 			continue
 		}
@@ -1165,7 +1132,7 @@ func RelabelCodexThreads(home, from, to string) ([]string, error) {
 			}
 			rs.Close()
 		}
-		db.Close()
+		closeDB()
 	}
 	if len(rows) == 0 {
 		return nil, nil
@@ -1184,8 +1151,8 @@ func RelabelCodexThreads(home, from, to string) ([]string, error) {
 	}
 	now := time.Now()
 	for _, r := range rows {
-		path := filepath.Clean(r.path)
-		if !filepath.IsAbs(path) || packed(path) || !strings.Contains(filepath.Base(path), r.id) || !sameDir(codexHomeOf(path), home) {
+		path := codexRolloutIn(home, r.path)
+		if !codexIsAbs(path) || packed(path) || !strings.Contains(filepath.Base(path), r.id) || !sameDir(codexHomeOf(path), home) {
 			continue
 		}
 		fi, err := os.Lstat(path)
@@ -1358,23 +1325,20 @@ func retagPagedCodexThreads(home, from, to string, only []string) ([]string, err
 // threads held and written in one transaction at a time; with only, those
 // of its ids alone.
 func retagPaged(home, path, from, to string, only []string) ([]string, error) {
-	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "_pragma=busy_timeout(5000)"}
-	if len(u.Path) >= 2 && u.Path[1] == ':' {
-		u.Path = "/" + u.Path
-	}
-	db, err := sql.Open("sqlite", u.String())
+	db, closeDB, err := openCodexStateRO(path)
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
 	var n int
 	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('threads') WHERE name IN ('id','model_provider','history_mode','rollout_path')`).Scan(&n); err != nil || n != 4 {
+		closeDB()
 		return nil, nil
 	}
 	type row struct{ id, path string }
 	var rows []row
 	rs, err := db.Query(`SELECT id, rollout_path FROM threads WHERE model_provider = ? AND history_mode = 'paginated'`, from)
 	if err != nil {
+		closeDB()
 		return nil, err
 	}
 	for rs.Next() {
@@ -1384,6 +1348,7 @@ func retagPaged(home, path, from, to string, only []string) ([]string, error) {
 		}
 	}
 	rs.Close()
+	closeDB()
 	var moved []string
 	var first error
 	now := time.Now()
@@ -1395,7 +1360,7 @@ func retagPaged(home, path, from, to string, only []string) ([]string, error) {
 		var letGos []func()
 		for _, r := range part {
 			if r.path != "" {
-				if fi, err := os.Stat(filepath.Clean(r.path)); err == nil && now.Sub(fi.ModTime()) < ActiveWindow {
+				if fi, err := os.Stat(codexRolloutIn(home, r.path)); err == nil && now.Sub(fi.ModTime()) < ActiveWindow {
 					continue
 				}
 			}
@@ -1409,8 +1374,7 @@ func retagPaged(home, path, from, to string, only []string) ([]string, error) {
 			letGos = append(letGos, letGo)
 			held = append(held, r.id)
 		}
-		done, err := retagRows(db, held, from, to)
-		forgetPaged()
+		done, err := updateCodexThreadProviders(path, held, from, to, true)
 		for _, letGo := range letGos {
 			letGo()
 		}
@@ -1420,40 +1384,6 @@ func retagPaged(home, path, from, to string, only []string) ([]string, error) {
 		}
 	}
 	return moved, first
-}
-
-// retagRows sets the rows ids still on from, and paginated, to to, in one
-// transaction, and says which ones it set.
-func retagRows(db *sql.DB, ids []string, from, to string) ([]string, error) {
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	tx, err := db.Begin()
-	if err != nil {
-		return nil, err
-	}
-	stmt, err := tx.Prepare(`UPDATE threads SET model_provider = ? WHERE id = ? AND model_provider = ? AND history_mode = 'paginated'`)
-	if err != nil {
-		tx.Rollback()
-		return nil, err
-	}
-	var done []string
-	for _, id := range ids {
-		res, err := stmt.Exec(to, id, from)
-		if err != nil {
-			stmt.Close()
-			tx.Rollback()
-			return nil, err
-		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			done = append(done, id)
-		}
-	}
-	stmt.Close()
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return done, nil
 }
 
 // RetagLoadedCodexThreads moves the threads a Codex has open (their writer
@@ -1495,18 +1425,14 @@ func RetagLoadedCodexThreadsBut(home, from, to string, keep func(id string) bool
 		}
 	}
 	for _, p := range codexStateDBs(home) {
-		u := url.URL{Scheme: "file", Path: filepath.ToSlash(p), RawQuery: "_pragma=busy_timeout(5000)"}
-		if len(u.Path) >= 2 && u.Path[1] == ':' {
-			u.Path = "/" + u.Path
-		}
-		db, err := sql.Open("sqlite", u.String())
+		db, closeDB, err := openCodexStateRO(p)
 		if err != nil {
 			fail(err)
 			continue
 		}
 		var n int
 		if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('threads') WHERE name IN ('id','model_provider','rollout_path')`).Scan(&n); err != nil || n != 3 {
-			db.Close()
+			closeDB()
 			continue
 		}
 		var hm int
@@ -1519,7 +1445,7 @@ func RetagLoadedCodexThreadsBut(home, from, to string, keep func(id string) bool
 		var rows []row
 		rs, err := db.Query(q, from)
 		if err != nil {
-			db.Close()
+			closeDB()
 			fail(err)
 			continue
 		}
@@ -1530,14 +1456,15 @@ func RetagLoadedCodexThreadsBut(home, from, to string, keep func(id string) bool
 			}
 		}
 		rs.Close()
+		closeDB()
 		var ids []string
 		for _, r := range rows {
 			if r.mode == "paginated" {
 				ids = append(ids, r.id)
 				continue
 			}
-			path := filepath.Clean(r.path)
-			if len(from) != len(to) || !filepath.IsAbs(path) || packed(path) || !strings.Contains(filepath.Base(path), r.id) || !sameDir(codexHomeOf(path), home) {
+			path := codexRolloutIn(home, r.path)
+			if len(from) != len(to) || !codexIsAbs(path) || packed(path) || !strings.Contains(filepath.Base(path), r.id) || !sameDir(codexHomeOf(path), home) {
 				continue
 			}
 			fi, err := os.Lstat(path)
@@ -1554,33 +1481,12 @@ func RetagLoadedCodexThreadsBut(home, from, to string, keep func(id string) bool
 			}
 		}
 		if len(ids) > 0 {
-			tx, err := db.Begin()
+			done, err := updateCodexThreadProviders(p, ids, from, to, false)
+			moved = append(moved, done...)
 			if err != nil {
 				fail(err)
-			} else {
-				stmt, perr := tx.Prepare(`UPDATE threads SET model_provider = ? WHERE id = ? AND model_provider = ?`)
-				if perr != nil {
-					fail(perr)
-					_ = tx.Rollback()
-				} else {
-					for _, id := range ids {
-						res, err := stmt.Exec(to, id, from)
-						if err != nil {
-							fail(err)
-							break
-						}
-						if c, _ := res.RowsAffected(); c > 0 {
-							moved = append(moved, id)
-						}
-					}
-					stmt.Close()
-					if err := tx.Commit(); err != nil {
-						fail(err)
-					}
-				}
 			}
 		}
-		db.Close()
 	}
 	forgetPaged()
 	return moved, first

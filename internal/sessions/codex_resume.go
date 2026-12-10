@@ -3,8 +3,6 @@ package sessions
 import (
 	"database/sql"
 	"log"
-	"net/url"
-	"path/filepath"
 	"strings"
 )
 
@@ -30,17 +28,13 @@ var codexBuiltinProviders = []string{"openai", "amazon-bedrock", "amazon-bedrock
 // names one.
 func codexSavedProvider(home, id, path string) string {
 	for _, p := range codexStateDBs(home) {
-		u := url.URL{Scheme: "file", Path: filepath.ToSlash(p), RawQuery: "mode=ro&_pragma=busy_timeout(2000)"}
-		if len(u.Path) >= 2 && u.Path[1] == ':' {
-			u.Path = "/" + u.Path
-		}
-		db, err := sql.Open("sqlite", u.String())
+		db, closeDB, err := openCodexStateRO(p)
 		if err != nil {
 			continue
 		}
 		var s sql.NullString
 		err = db.QueryRow(`SELECT model_provider FROM threads WHERE id = ?`, id).Scan(&s)
-		db.Close()
+		closeDB()
 		if err == nil && s.String != "" {
 			return s.String
 		}

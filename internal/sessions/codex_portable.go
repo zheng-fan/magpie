@@ -476,6 +476,9 @@ func editRollout(ctx context.Context, home, path string, edits func() func(line 
 // its thread's lock, and gives what lets both go; errRolloutHeld when a
 // Codex holds it. A thread whose lock was never made is free.
 func takeThread(home, thread string) (func(), error) {
+	if distro, _, linuxHome, ok := wslShareOf(home); ok {
+		return wslTakeCodexThread(distro, linuxHome, thread)
+	}
 	locks := filepath.Join(home, "thread-writer-locks")
 	unlock, held := filelock.Lock(filepath.Join(locks, ".coordination.lock"), filelock.Wait)
 	if !held {

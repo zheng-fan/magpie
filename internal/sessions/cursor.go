@@ -231,8 +231,8 @@ func openAppStore(path string) (db *sql.DB, done func(), err error) {
 // onWSLShare is whether path is in a WSL distro, read through Windows'
 // share of it.
 func onWSLShare(path string) bool {
-	p := strings.ToLower(strings.ReplaceAll(path, `\`, "/"))
-	return strings.HasPrefix(p, "//wsl.localhost/") || strings.HasPrefix(p, "//wsl$/")
+	_, _, _, ok := wslShareOf(path)
+	return ok
 }
 
 // openSQLite opens the SQLite database at p, with query as its URI's.
